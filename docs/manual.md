@@ -371,7 +371,7 @@ state/ticket 以 JSON 存于 `wecom-auth-center:state:*` 与 `wecom-auth-center:
 | --- | --- | --- |
 | `enabled` | `false` | 开启后提供 `/status` 监控页与 `/api/status` 数据接口 |
 | `token` | — | 访问令牌，`enabled: true` 时必填（建议 `openssl rand -hex 16` 生成），以 `?token=` 方式校验 |
-| `data_path` | `status-metrics.json` | 统计持久化文件，每 60 秒原子落盘、启动时加载，重启后历史保留；Docker 部署需挂载可写目录 |
+| `data_path` | `status-metrics.json` | 统计持久化文件，每 60 秒原子落盘（fsync 文件与目录）、启动时加载，正常重启后历史保留；文件损坏时自动备份为 `status-metrics.json.corrupt-<时间戳>` 并从零累计；Docker 部署需挂载可写目录 |
 
 监控页展示：近 7 天登录发起/登录成功、今日登录发起/兑换成功 4 张统计卡，近 7 天趋势图（页面内自绘 SVG，无外部图表库），今日拒绝事件明细（state 失败/签名失败/ticket 拒绝等），版本与构建信息、运行时长、存储驱动与 Redis 在线状态，30 秒自动刷新。统计按日分桶保留 7 天，与审计事件同名同点位采集。
 
@@ -487,7 +487,7 @@ docker run ... -v /opt/wecom-auth-center/audit:/app/audit ...
 开启 `status.enabled` 并配置 `status.token` 后，浏览器访问 `https://auth域名/status?token=你的令牌` 查看运行状态：近 7 天与今日的登录发起、ticket 签发、兑换成功统计，今日拒绝事件（state 失败 / 签名失败 / ticket 拒绝），最近登录流水（企微账号、姓名、来源应用与登录发起 IP，点击行可弹窗查看成员完整档案），版本与构建信息、运行时长、存储驱动与 Redis 在线状态，每 30 秒自动刷新。
 
 - 数据接口为同令牌的 `/api/status?token=`，可供脚本采集；令牌错误返回 403，`status.enabled: false` 时按 404 处理；
-- 统计与审计事件同名同点位采集，按日分桶保留 7 天，每 60 秒落盘至 `status.data_path`，重启自动恢复；
+- 统计与审计事件同名同点位采集，按日分桶保留 7 天，每 60 秒落盘至 `status.data_path`（写入后 fsync 文件与目录），正常重启自动恢复；异常断电导致文件损坏时，启动会先备份为 `status-metrics.json.corrupt-<时间戳>` 再从零累计，其他读取错误则拒绝启动，避免覆盖历史数据；
 - Docker 部署时 `data_path` 须落在挂载的可写目录，例如追加 `-v /opt/wecom-auth-center/data:/app/data` 并设 `data_path: "/app/data/status-metrics.json"`；
 - 页面仅含聚合计数与运行信息，不含密钥与用户身份；如需限制访问范围，可在 Nginx 反代上对 `/status` 与 `/api/status` 加来源 IP 或 Basic Auth 控制。
 

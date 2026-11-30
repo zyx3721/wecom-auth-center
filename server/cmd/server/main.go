@@ -166,7 +166,12 @@ func startMetricsSaver(cfg *config.Config, met *metrics.Metrics, logger *slog.Lo
 		return func() {}
 	}
 	if err := met.Load(cfg.Status.DataPath); err != nil {
-		logger.Warn("监控统计加载失败，从零开始累计", "path", cfg.Status.DataPath, "error", err)
+		if errors.Is(err, metrics.ErrCorrupt) {
+			logger.Warn("监控统计文件损坏，已备份并从零开始累计", "path", cfg.Status.DataPath, "error", err)
+		} else {
+			logger.Error("监控统计加载失败，拒绝启动以避免覆盖历史数据", "path", cfg.Status.DataPath, "error", err)
+			os.Exit(1)
+		}
 	}
 	logger.Info("已启用监控页", "path", "/status", "data_path", cfg.Status.DataPath)
 	stop := make(chan struct{})

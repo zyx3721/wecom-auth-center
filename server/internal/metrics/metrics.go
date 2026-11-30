@@ -3,15 +3,20 @@ package metrics
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"sync"
 	"time"
 
 	"github.com/jerion/wecom-auth-center/server/internal/store"
 )
+
+// ErrCorrupt 标记持久化统计文件无法解析，调用方可据此选择备份后从零累计
+var ErrCorrupt = errors.New("监控统计文件损坏")
 
 // retainedDays 统计保留的天数（含今日）
 const retainedDays = 7
@@ -135,37 +140,76 @@ func (m *Metrics) Snapshot() Snapshot {
 	return Snapshot{StartedAt: m.started, Days: days, Today: today, Total: total}
 }
 
-// Save 将计数原子落盘（临时文件 + rename），空目录自动创建
+// Save 将计数原子落盘（临时文件 + fsync + rename + 目录同步），空目录自动创建
 func (m *Metrics) Save(path string) error {
 	if m == nil {
 		return nil
 	}
 	m.mu.Lock()
 	m.pruneLocked()
-	model := persistModel{UpdatedAt: m.now(), Days: m.days, Recent: m.recent}
+	payload, err := json.Marshal(persistModel{UpdatedAt: m.now(), Days: m.days, Recent: m.recent})
 	m.mu.Unlock()
-
-	payload, err := json.Marshal(model)
 	if err != nil {
 		return fmt.Errorf("序列化监控统计: %w", err)
 	}
-	if dir := filepath.Dir(path); dir != "" && dir != "." {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return fmt.Errorf("创建统计目录: %w", err)
-		}
+	dir := filepath.Dir(path)
+	if dir == "" {
+		dir = "."
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("创建统计目录: %w", err)
 	}
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, payload, 0o600); err != nil {
-		return fmt.Errorf("写入统计临时文件: %w", err)
+	if err := writeFileSync(tmp, payload); err != nil {
+		return err
 	}
 	if err := os.Rename(tmp, path); err != nil {
 		_ = os.Remove(tmp)
 		return fmt.Errorf("替换统计文件: %w", err)
 	}
+	if err := syncDir(dir); err != nil {
+		return fmt.Errorf("同步统计目录: %w", err)
+	}
 	return nil
 }
 
-// Load 从文件恢复计数；文件不存在返回 nil 不视为错误
+// writeFileSync 写入文件并同步到磁盘，失败时清理临时文件
+func writeFileSync(path string, payload []byte) error {
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return fmt.Errorf("写入统计临时文件: %w", err)
+	}
+	if _, err := file.Write(payload); err != nil {
+		file.Close()
+		_ = os.Remove(path)
+		return fmt.Errorf("写入统计临时文件: %w", err)
+	}
+	if err := file.Sync(); err != nil {
+		file.Close()
+		_ = os.Remove(path)
+		return fmt.Errorf("同步统计临时文件: %w", err)
+	}
+	if err := file.Close(); err != nil {
+		_ = os.Remove(path)
+		return fmt.Errorf("关闭统计临时文件: %w", err)
+	}
+	return nil
+}
+
+// syncDir 将目录项变更同步到磁盘，Windows 不支持目录 fsync 时跳过
+func syncDir(dir string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	file, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	return file.Sync()
+}
+
+// Load 从文件恢复计数；文件不存在返回 nil，文件损坏时备份并返回 ErrCorrupt
 func (m *Metrics) Load(path string) error {
 	if m == nil {
 		return nil
@@ -179,7 +223,11 @@ func (m *Metrics) Load(path string) error {
 	}
 	var model persistModel
 	if err := json.Unmarshal(payload, &model); err != nil {
-		return fmt.Errorf("解析监控统计 %s: %w", path, err)
+		backup := fmt.Sprintf("%s.corrupt-%s", path, time.Now().Format("20060102-150405"))
+		if renameErr := os.Rename(path, backup); renameErr != nil {
+			return fmt.Errorf("解析监控统计 %s: %w（备份损坏文件失败: %v）", path, err, renameErr)
+		}
+		return fmt.Errorf("%w: 解析 %s: %v（已备份为 %s）", ErrCorrupt, path, err, backup)
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
